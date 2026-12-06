@@ -15,7 +15,14 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { apiClient } from '@/services/api'
+import {
+  apiClient,
+  directGroqChat,
+  getApiBaseUrl,
+  getGroqApiKey,
+  setApiBaseUrl,
+  setGroqApiKey,
+} from '@/services/api'
 
 /* ────────────────────────── types ────────────────────────── */
 
@@ -235,6 +242,12 @@ export const ChatPage: React.FC = () => {
   const [lastAgentReply, setLastAgentReply] = useState('')
   const [isMuted, setIsMuted] = useState(false)
   const [wakeWordActive, setWakeWordActive] = useState(true)
+
+  /* ── Connection / Online Settings Modal ── */
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [apiUrlInput, setApiUrlInput] = useState(() => getApiBaseUrl())
+  const [groqKeyInput, setGroqKeyInput] = useState(() => getGroqApiKey())
+  const [settingsStatus, setSettingsStatus] = useState('')
 
   /* ── refs ── */
   const chatEndRef = useRef<HTMLDivElement>(null)
@@ -573,7 +586,51 @@ export const ChatPage: React.FC = () => {
       }
     } catch (err: any) {
       if (err?.name === 'CanceledError' || err?.name === 'AbortError') return
-      const errMsg = err?.response?.data?.detail || err?.message || 'Something went wrong'
+
+      // If backend is unreachable from online GitHub Pages, try direct Groq fallback if key is saved
+      const savedGroqKey = getGroqApiKey()
+      if (!err?.response && savedGroqKey && !imageFile) {
+        try {
+          const historyForGroq = messages
+            .filter(m => m.role === 'user' || m.role === 'assistant')
+            .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }))
+          historyForGroq.push({ role: 'user', content: text })
+          const reply = await directGroqChat(historyForGroq, savedGroqKey)
+          setMessages(prev =>
+            prev.map(m => (m.id === assistantId ? { ...m, content: reply } : m))
+          )
+          if (isVoice) {
+            setLastAgentReply(reply)
+            updateVoiceState('speaking')
+            speak(reply, () => {
+              if (isSpeakingCanceledRef.current) return
+              updateVoiceState('idle')
+              if (isVoiceModeOpenRef.current) {
+                setTimeout(() => {
+                  if (isVoiceModeOpenRef.current && !isSpeakingCanceledRef.current) {
+                    startVoiceRecording()
+                  }
+                }, 300)
+              }
+            })
+          } else if (ttsEnabled) {
+            speak(reply)
+          }
+          return
+        } catch (groqErr: any) {
+          const gMsg = groqErr?.message || 'Groq fallback failed'
+          setMessages(prev =>
+            prev.map(m => (m.id === assistantId ? { ...m, content: `⚠️ Error: ${gMsg}` } : m))
+          )
+          if (isVoice) setVoiceAgentState('idle')
+          return
+        }
+      }
+
+      const isNetworkErr = !err?.response
+      const errMsg = isNetworkErr
+        ? `Cannot reach backend at ${getApiBaseUrl()}. Make sure your local backend is running on port 8000, or open ⚙️ Connection Settings in the sidebar to set a public Backend URL or a Groq API key for standalone online mode.`
+        : err?.response?.data?.detail || err?.message || 'Something went wrong'
       setMessages(prev =>
         prev.map(m =>
           m.id === assistantId
@@ -1030,8 +1087,27 @@ export const ChatPage: React.FC = () => {
           ))}
         </div>
 
-        <div style={{ padding: '12px 16px', borderTop: '1px solid #222', fontSize: 11, color: '#555' }}>
-          Sanve • EVE-NG Copilot
+        <div style={{ padding: '12px 16px', borderTop: '1px solid #222', fontSize: 11, color: '#888', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span>Sanve • EVE-NG Copilot</span>
+          <button
+            onClick={() => {
+              setApiUrlInput(getApiBaseUrl())
+              setGroqKeyInput(getGroqApiKey())
+              setSettingsStatus('')
+              setIsSettingsOpen(true)
+            }}
+            style={{
+              background: '#1e1e1e',
+              border: '1px solid #333',
+              color: '#ccc',
+              borderRadius: 6,
+              padding: '4px 8px',
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >
+            ⚙️ Settings
+          </button>
         </div>
       </aside>
 
@@ -1867,6 +1943,132 @@ export const ChatPage: React.FC = () => {
             >
               <StopIcon />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ══════ CONNECTION SETTINGS MODAL ══════ */}
+      {isSettingsOpen && (
+        <div
+          onClick={() => setIsSettingsOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 120,
+            background: 'rgba(0,0,0,0.72)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 460,
+              background: '#141414',
+              border: '1px solid #2b2b2b',
+              borderRadius: 14,
+              padding: 22,
+              color: '#e5e5e5',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.6)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Connection Settings</h3>
+              <button
+                onClick={() => setIsSettingsOpen(false)}
+                style={{ background: 'none', border: 'none', color: '#888', cursor: 'pointer', fontSize: 18 }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ marginBottom: 14 }}>
+              <label style={{ display: 'block', fontSize: 12, color: '#aaa', marginBottom: 6 }}>
+                Backend API URL (Local or Tunnel)
+              </label>
+              <input
+                type="text"
+                value={apiUrlInput}
+                onChange={e => setApiUrlInput(e.target.value)}
+                placeholder="http://127.0.0.1:8000/api/v1"
+                style={{
+                  width: '100%',
+                  padding: '9px 12px',
+                  background: '#0d0d0d',
+                  border: '1px solid #333',
+                  borderRadius: 8,
+                  color: '#fff',
+                  fontSize: 13,
+                  boxSizing: 'border-box',
+                }}
+              />
+            </div>
+
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: 'block', fontSize: 12, color: '#aaa', marginBottom: 6 }}>
+                Groq API Key (Optional standalone online fallback)
+              </label>
+              <input
+                type="password"
+                value={groqKeyInput}
+                onChange={e => setGroqKeyInput(e.target.value)}
+                placeholder="gsk_..."
+                style={{
+                  width: '100%',
+                  padding: '9px 12px',
+                  background: '#0d0d0d',
+                  border: '1px solid #333',
+                  borderRadius: 8,
+                  color: '#fff',
+                  fontSize: 13,
+                  boxSizing: 'border-box',
+                }}
+              />
+              <div style={{ fontSize: 11, color: '#666', marginTop: 4 }}>
+                Stored only in your browser localStorage. Enables AI chat on GitHub Pages even when the local backend is offline.
+              </div>
+            </div>
+
+            {settingsStatus && (
+              <div style={{ fontSize: 12, color: '#38bdf8', marginBottom: 12 }}>{settingsStatus}</div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button
+                onClick={async () => {
+                  setApiBaseUrl(apiUrlInput)
+                  setGroqApiKey(groqKeyInput)
+                  setSettingsStatus('Testing connection...')
+                  try {
+                    await apiClient.api.get('/health', { timeout: 5000 })
+                    setSettingsStatus('✅ Saved & connected to backend!')
+                    loadConversations()
+                  } catch {
+                    setSettingsStatus(
+                      groqKeyInput.trim()
+                        ? '⚠️ Backend offline, but Groq standalone key is saved!'
+                        : '⚠️ Saved, but backend is currently unreachable.'
+                    )
+                  }
+                }}
+                style={{
+                  background: '#2563eb',
+                  border: 'none',
+                  color: '#fff',
+                  borderRadius: 8,
+                  padding: '8px 16px',
+                  fontSize: 13,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                }}
+              >
+                Save & Test
+              </button>
+            </div>
           </div>
         </div>
       )}

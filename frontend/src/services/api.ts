@@ -1,17 +1,81 @@
 import axios from 'axios'
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL ||
-  (typeof window !== 'undefined' ? localStorage.getItem('sanve_api_url') : null) ||
-  'http://127.0.0.1:8000/api/v1'
+const DEFAULT_API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api/v1'
+
+export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const saved = localStorage.getItem('sanve_api_url')?.trim()
+    if (saved) return saved.replace(/\/+$/, '')
+  }
+  return DEFAULT_API_BASE_URL
+}
+
+export function setApiBaseUrl(url: string): void {
+  if (typeof window !== 'undefined') {
+    const clean = url.trim().replace(/\/+$/, '')
+    if (clean) localStorage.setItem('sanve_api_url', clean)
+    else localStorage.removeItem('sanve_api_url')
+  }
+}
+
+export function getGroqApiKey(): string {
+  if (typeof window !== 'undefined') {
+    return localStorage.getItem('sanve_groq_key')?.trim() || ''
+  }
+  return ''
+}
+
+export function setGroqApiKey(key: string): void {
+  if (typeof window !== 'undefined') {
+    const clean = key.trim()
+    if (clean) localStorage.setItem('sanve_groq_key', clean)
+    else localStorage.removeItem('sanve_groq_key')
+  }
+}
 
 export const api = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: getApiBaseUrl(),
   headers: {
     'Content-Type': 'application/json',
   },
   timeout: 30000,
 })
+
+api.interceptors.request.use((config) => {
+  config.baseURL = getApiBaseUrl()
+  return config
+})
+
+export async function directGroqChat(
+  history: { role: 'user' | 'assistant' | 'system'; content: string }[],
+  apiKey: string
+): Promise<string> {
+  const sys = {
+    role: 'system' as const,
+    content:
+      'You are Sanve, an expert AI assistant for network engineering. Always identify yourself as Sanve and respond in clear, professional English. Help with Cisco/Juniper/Arista configurations, OSPF/BGP/VLAN troubleshooting, subnetting, and network design.',
+  }
+  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      messages: [sys, ...history.slice(-12)],
+      temperature: 0.4,
+      max_tokens: 1024,
+    }),
+  })
+  if (!resp.ok) {
+    const errBody = await resp.text()
+    throw new Error(`Groq API error (${resp.status}): ${errBody}`)
+  }
+  const data = await resp.json()
+  return data?.choices?.[0]?.message?.content?.trim() || 'No response from Groq.'
+}
 
 api.interceptors.response.use(
   (response) => response,
