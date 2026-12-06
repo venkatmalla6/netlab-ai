@@ -9,7 +9,7 @@ os.environ["DISABLE_SQLALCHEMY_CEXT"] = "1"
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_v1_router
@@ -53,16 +53,8 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_private_network=True,
 )
-
-
-@app.middleware("http")
-async def add_private_network_access_header(request: Request, call_next):
-    """Allow HTTPS origins (e.g. GitHub Pages) to reach local 127.0.0.1 backend in Chrome/Edge."""
-    response = await call_next(request)
-    if request.headers.get("access-control-request-private-network") == "true":
-        response.headers["Access-Control-Allow-Private-Network"] = "true"
-    return response
 
 # Include API v1 router
 app.include_router(api_v1_router, prefix="/api/v1")
