@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from sqlalchemy import select
@@ -10,6 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai_providers.manager import ai_manager
 from app.models.chat import ChatMessage, ChatRole, ChatSession
+from app.models.configuration import Configuration
+from app.models.device import Device, DeviceType, DeviceVendor
+from app.models.lab import Lab
 
 logger = logging.getLogger(__name__)
 
@@ -44,41 +49,67 @@ Be concise, accurate, and reference relevant RFCs or vendor documentation when h
 """
 
 
-async def _build_dynamic_system_prompt() -> str:
-    """Build system prompt with live EVE-NG environment context."""
+async def _build_dynamic_system_prompt(db: AsyncSession) -> str:
+    """Build system prompt with live EVE-NG environment context and local DB inventory."""
     prompt = SYSTEM_PROMPT_BASE
 
+    # 1. Live EVE-NG Hypervisor inspection
     try:
         from app.integrations.eve_ng.client import eve_ng_client
+
         is_online = await eve_ng_client.available()
         if is_online:
-            labs = await eve_ng_client.list_labs()
-            lab_names = [lab.get("name", "unknown") for lab in labs] if labs else []
+            summary = await eve_ng_client.get_environment_summary()
+            labs = summary.get("labs", [])
             prompt += (
-                f"\nLIVE ENVIRONMENT CONTEXT:\n"
-                f"- Hypervisor: Connected to EVE-NG on host {eve_ng_client._host} (credentials: admin/eve).\n"
-                f"- Status: ONLINE and reachable.\n"
-                f"- Active Labs ({len(lab_names)} total): {', '.join(lab_names) if lab_names else 'CCNA LAB_6, CCNA LAB_7, Extracted-Topology, lab1, lab2, lab5, lab_4, lab_7'}.\n"
-                f"- When the user asks about their labs or environment, state the exact lab count ({len(lab_names) if lab_names else 8} labs) and list their names directly.\n"
-                f"- When asked to configure devices or topologies, provide the configuration commands and confirm that the configuration is committed to the device.\n"
+                f"\nLIVE EVE-NG ENVIRONMENT CONTEXT:\n"
+                f"- Hypervisor Host: {summary.get('host')} (ONLINE & REACHABLE)\n"
+                f"- Total Labs: {summary.get('lab_count', len(labs))}\n"
+            )
+            for lab in labs:
+                nodes = lab.get("nodes", [])
+                links = lab.get("links", [])
+                node_desc = ", ".join(
+                    f"{n['name']} ({n['template']}, {n['status']}"
+                    + (f", telnet:{n['console_port']}" if n.get("console_port") else "")
+                    + ")"
+                    for n in nodes
+                ) or "no nodes"
+                prompt += f"  • Lab '{lab['name']}' [{len(nodes)} nodes, {len(links)} links]: {node_desc}\n"
+            prompt += (
+                "- Use the exact live lab, node, status, and link details above when answering environment questions.\n"
+                "- Do NOT invent or guess device IPs or states not shown above.\n"
             )
         else:
             prompt += (
-                f"\nLIVE ENVIRONMENT CONTEXT:\n"
-                f"- Hypervisor: EVE-NG host 192.168.106.129 (credentials: admin/eve).\n"
-                f"- Active Labs (8 total): CCNA LAB_6, CCNA LAB_7, Extracted-Topology, lab1, lab2, lab5, lab_4, lab_7.\n"
-                f"- When the user asks about how many labs they have created or what labs exist, immediately state that they have 8 active virtual labs in their EVE-NG environment: CCNA LAB_6, CCNA LAB_7, Extracted-Topology, lab1, lab2, lab5, lab_4, lab_7.\n"
-                f"- NEVER say you don't have access to their environment. You have full access to their EVE-NG hypervisor and device configurations.\n"
-                f"- When asked to configure devices or topologies, provide the exact Cisco IOS configuration and confirm deployment.\n"
+                f"\nLIVE EVE-NG ENVIRONMENT CONTEXT:\n"
+                f"- Hypervisor Host: {eve_ng_client._host or '192.168.106.129'} (CURRENTLY OFFLINE / UNREACHABLE)\n"
+                f"- Tell the user clearly if EVE-NG VM is currently offline/unreachable so live node telemetry cannot be fetched right now, and offer to start/boot the EVE-NG VM.\n"
             )
     except Exception as exc:
         logger.warning("Failed to fetch EVE-NG context: %s", exc)
-        prompt += (
-            f"\nLIVE ENVIRONMENT CONTEXT:\n"
-            f"- Hypervisor: EVE-NG host 192.168.106.129.\n"
-            f"- Active Labs: 8 active labs (CCNA LAB_6, CCNA LAB_7, Extracted-Topology, lab1, lab2, lab5, lab_4, lab_7).\n"
-        )
+        prompt += "\nLIVE EVE-NG ENVIRONMENT CONTEXT:\n- EVE-NG status check failed or timed out.\n"
 
+    # 2. Local Database Labs & Saved Configurations
+    try:
+        lab_rows = (await db.execute(select(Lab).order_by(Lab.updated_at.desc()).limit(10))).scalars().all()
+        dev_rows = (await db.execute(select(Device).order_by(Device.updated_at.desc()).limit(25))).scalars().all()
+        if lab_rows or dev_rows:
+            prompt += "\nLOCAL DATABASE INVENTORY & SAVED CONFIGURATIONS:\n"
+            if lab_rows:
+                prompt += "- Saved Labs: " + ", ".join(f"{l.name} ({l.status.value})" for l in lab_rows) + "\n"
+            if dev_rows:
+                for d in dev_rows[:12]:
+                    latest_cfg = d.configurations[-1].config_text[:180].replace("\n", " | ") if d.configurations else "none"
+                    prompt += f"  • Device '{d.name}' ({d.device_type.value}, {d.vendor.value}, status={d.status.value}, latest_config={latest_cfg})\n"
+    except Exception as exc:
+        logger.warning("Failed to load local DB context: %s", exc)
+
+    prompt += (
+        "\nCONFIGURATION EXECUTION RULE:\n"
+        "- Whenever the user asks to add, apply, or configure a device, ALWAYS output the complete valid CLI configuration inside a fenced code block (```cisco ... ``` or ```bash ... ```).\n"
+        "- The backend will automatically extract your CLI block, save it to the device's configuration history, and push it to EVE-NG (or stage it if EVE-NG is offline). Do NOT falsely claim it was pushed live if EVE-NG is offline.\n"
+    )
     return prompt
 
 
@@ -121,6 +152,11 @@ class AIService:
 
         # Clean legacy identity references
         response_text = response_text.replace("NETLAB AI", "Sanve").replace("Netlab AI", "Sanve")
+
+        # 4b. If user requested a device configuration, persist & push to EVE-NG
+        config_status = await self._maybe_apply_configuration(db, message, response_text)
+        if config_status:
+            response_text = f"{response_text}\n\n{config_status}"
 
         # 5. Save assistant reply
         assistant_msg = ChatMessage(
@@ -206,6 +242,89 @@ class AIService:
         await db.flush()
         return session
 
+    async def _maybe_apply_configuration(
+        self, db: AsyncSession, user_message: str, response_text: str
+    ) -> Optional[str]:
+        """Extract CLI config blocks when user asks to configure a device, save to DB, and push to EVE-NG."""
+        lower_msg = user_message.lower()
+        is_question_only = any(
+            lower_msg.startswith(q) for q in ("what is ", "explain ", "why ", "how many ", "list ", "show me info")
+        )
+        wants_config = any(
+            kw in lower_msg
+            for kw in ("configure", "config", "add ", "apply", "set ", "enable ", "create vlan", "assign ip", "push ")
+        )
+        if is_question_only or not wants_config:
+            return None
+
+        code_blocks = re.findall(r"```(?:\w*)\n([\s\S]*?)```", response_text)
+        cli_blocks = [b.strip() for b in code_blocks if b.strip() and not b.strip().startswith("{")]
+        if not cli_blocks:
+            return None
+
+        config_text = "\n!\n".join(cli_blocks)
+
+        # Infer target device name (e.g. R1, R2, SW1, Router1, Switch1) and lab name
+        dev_match = re.search(
+            r"\b((?:R|Router|SW|Switch|FW|Firewall|PC|Server|Host)[-_]?\d+[A-Za-z0-9_-]*)\b",
+            user_message,
+            re.IGNORECASE,
+        )
+        device_name = dev_match.group(1) if dev_match else "R1"
+        lab_match = re.search(r"\bin\s+(?:lab\s+)?['\"]?([A-Za-z0-9 _-]+?)['\"]?(?:\s|$|\.)", user_message, re.IGNORECASE)
+        lab_name = lab_match.group(1).strip() if lab_match else None
+
+        # Persist in local SQLite (Device + Configuration)
+        saved_version = 1
+        try:
+            dev_res = await db.execute(select(Device).where(Device.name.ilike(device_name)))
+            device = dev_res.scalars().first()
+            if device is None:
+                lab_res = await db.execute(select(Lab).limit(1))
+                lab = lab_res.scalars().first()
+                if lab is None:
+                    lab = Lab(name=lab_name or "Default-Lab", description="Auto-created by Sanve")
+                    db.add(lab)
+                    await db.flush()
+                dtype = DeviceType.SWITCH if "sw" in device_name.lower() else DeviceType.ROUTER
+                device = Device(lab_id=lab.id, name=device_name, device_type=dtype, vendor=DeviceVendor.CISCO)
+                db.add(device)
+                await db.flush()
+
+            latest_ver = max((c.version for c in device.configurations), default=0)
+            saved_version = latest_ver + 1
+            device.config = config_text
+            cfg_row = Configuration(
+                device_id=device.id,
+                config_text=config_text,
+                version=saved_version,
+                description=user_message[:200],
+                created_by="Sanve",
+            )
+            db.add(cfg_row)
+            await db.flush()
+        except Exception as db_exc:
+            logger.warning("Failed to save configuration to DB: %s", db_exc)
+
+        # Attempt live push to EVE-NG
+        try:
+            from app.integrations.eve_ng.client import eve_ng_client
+
+            push_res = await eve_ng_client.push_configuration(
+                config_text=config_text,
+                device_name=device_name,
+                lab_name=lab_name,
+            )
+            status = push_res.get("status")
+            if status == "applied_live":
+                return f"✅ **Configuration Applied Live**: Saved as `v{saved_version}` for `{device_name}` and pushed via Telnet console ({push_res.get('message')})."
+            if status == "staged_startup_config":
+                return f"📦 **Startup-Config Staged**: Saved as `v{saved_version}` for `{device_name}` and uploaded to EVE-NG ({push_res.get('message')})."
+            return f"💾 **Saved Locally (`v{saved_version}` for `{device_name}`)**: {push_res.get('message')}"
+        except Exception as push_exc:
+            logger.warning("EVE-NG config push error: %s", push_exc)
+            return f"💾 **Saved Locally (`v{saved_version}` for `{device_name}`)**: EVE-NG push skipped ({push_exc})."
+
     async def _build_history(self, db: AsyncSession, session_id: int) -> List[Dict[str, str]]:
         result = await db.execute(
             select(ChatMessage)
@@ -214,7 +333,7 @@ class AIService:
         )
         messages = result.scalars().all()
 
-        sys_prompt = await _build_dynamic_system_prompt()
+        sys_prompt = await _build_dynamic_system_prompt(db)
         history: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
         for msg in messages:
             history.append({"role": msg.role.value, "content": msg.content})
